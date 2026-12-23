@@ -12,6 +12,7 @@
 
 #include <QMutex>
 
+#include <cstdlib>
 #include <map>
 #include <memory> // std::unique_ptr
 #include <span>
@@ -42,6 +43,7 @@ private:
     ~DDCutilPrivateSingleton();
 
     void detect();
+    void detectDisplays(DDCA_Display_Ref only = nullptr);
     const std::map<QString, std::unique_ptr<DDCutilDisplay>> &displays();
 
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
@@ -133,11 +135,18 @@ void DDCutilPrivateSingleton::detect()
         return;
     }
     m_performedDetection = true;
+    detectDisplays();
+}
 
+void DDCutilPrivateSingleton::detectDisplays(DDCA_Display_Ref only)
+{
     qCDebug(POWERDEVIL) << "[DDCutilDetector]: Check for monitors using ddca_get_display_refs()...";
     // Inquire about detected monitors.
     DDCA_Display_Ref *displayRefs = nullptr;
-    ddca_get_display_refs(false, &displayRefs);
+    if (ddca_get_display_refs(false, &displayRefs) != DDCRC_OK || !displayRefs) {
+        return;
+    }
+    const std::unique_ptr<DDCA_Display_Ref, decltype(&std::free)> refsGuard(displayRefs, &std::free);
 
     int displayCount = 0;
     while (displayRefs[displayCount] != nullptr) {
@@ -146,6 +155,9 @@ void DDCutilPrivateSingleton::detect()
     qCDebug(POWERDEVIL) << "[DDCutilDetector]:" << displayCount << "display(s) were detected";
 
     for (int i = 0; i < displayCount; ++i) {
+        if (only && displayRefs[i] != only) {
+            continue;
+        }
 #if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 1, 0)
         if (ddca_validate_display_ref(displayRefs[i], true /*require_not_asleep*/) != DDCRC_OK) {
             continue;
@@ -223,6 +235,21 @@ void DDCutilPrivateSingleton::displayStatusChanged(DDCA_Display_Status_Event &ev
     if (event.event_type == DDCA_EVENT_DISPLAY_CONNECTED) {
         qCDebug(POWERDEVIL) << "[DDCutilDetector]: DDCA_EVENT_DISPLAY_CONNECTED signal arrived";
         Q_EMIT displayAdded();
+#if DDCUTIL_VERSION >= QT_VERSION_CHECK(2, 2, 0)
+    } else if (event.event_type == DDCA_EVENT_DDC_ENABLED && event.dref && (event.flags & DDCA_DISPLAY_EVENT_DDC_WORKING)) {
+        // The recheck already updated libddcutil's list. A full redetection
+        // would invalidate handles for other displays and restart the watcher.
+        const QString id = DDCutilDisplay::generatePathId(event.io_path);
+        QMetaObject::invokeMethod(this, [this, id, ref = event.dref]() {
+            if (!m_performedDetection || m_displays.contains(id) || m_pendingDisplays.contains(id)) {
+                return;
+            }
+            detectDisplays(ref);
+            if (m_displays.contains(id)) {
+                Q_EMIT displaysChanged();
+            }
+        }, Qt::QueuedConnection);
+#endif
     } else if (event.event_type == DDCA_EVENT_DISPLAY_DISCONNECTED) {
         qCDebug(POWERDEVIL) << "[DDCutilDetector]: DDCA_EVENT_DISPLAY_DISCONNECTED signal arrived";
         Q_EMIT displayRemoved(DDCutilDisplay::generatePathId(event.io_path));
